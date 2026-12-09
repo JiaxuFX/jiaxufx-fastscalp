@@ -16,12 +16,20 @@ async function authorized(request,env){
   const b=await crypto.subtle.digest('SHA-256',enc.encode('Bearer '+expected));
   return crypto.subtle.timingSafeEqual(a,b);
 }
-async function check(fn){try{return await fn();}catch{return 'FAILED (connection or configuration)';}}
-async function telegram(env,method,body){
-  const r=await fetch('https://api.telegram.org/bot'+env.TELEGRAM_BOT_TOKEN+'/'+method,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(10000),redirect:'error'});
-  const d=await r.json();return {ok:r.ok&&d.ok===true,result:d.result,status:r.status};
+async function check(fn){try{return await fn();}catch(e){const n=e?.name;return 'FAILED ('+(['TypeError','SyntaxError','AbortError','TimeoutError','RangeError'].includes(n)?n:'RuntimeError')+')';}}
+async function requestJSON(url,options){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),10000);
+  try { const r=await fetch(url,{...options,signal:controller.signal,redirect:'manual'});
+    let d=null;try{d=await r.json();}catch(e){if(r.ok)throw e;}
+    return {ok:r.ok,status:r.status,data:d};
+  } finally {clearTimeout(timer);}
 }
-const page=`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>FastScalp Diagnostics</title><style>body{background:#101015;color:#eee;font:16px system-ui;padding:20px;max-width:640px;margin:auto}h1{color:#c084fc}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;border-radius:10px;font:inherit}input{background:#222;color:white;border:1px solid #777}button{background:#7e22ce;color:white;border:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#222;padding:15px;border-radius:10px}</style></head><body><h1>FastScalp V1.0</h1><p>Private connectivity diagnostics. No market scanner.</p><label for="key">Diagnostic access key</label><input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"><button id="check">Check credentials and database</button><button id="send">Send Telegram test messages</button><pre id="result">Ready</pre><script>const k=document.getElementById('key'),r=document.getElementById('result'),buttons=[document.getElementById('check'),document.getElementById('send')];async function run(action){if(!k.value)return;r.textContent='Testingâ¦';buttons.forEach(b=>b.disabled=true);try{const res=await fetch('/diagnostics/'+action,{method:'POST',headers:{Authorization:'Bearer '+k.value},cache:'no-store'});r.textContent=JSON.stringify(await res.json(),null,2);}catch{r.textContent='Request failed';}finally{buttons.forEach(b=>b.disabled=false);}}buttons[0].onclick=()=>run('check');buttons[1].onclick=()=>{if(confirm('Send one test message to each FastScalp destination?'))run('telegram');};</script></body></html>`;
+async function telegram(env,method,body){
+  const r=await requestJSON('https://api.telegram.org/bot'+env.TELEGRAM_BOT_TOKEN.trim()+'/'+method,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  return {ok:r.ok&&r.data?.ok===true,result:r.data?.result,status:r.status};
+}
+const page=`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>FastScalp Diagnostics</title><style>body{background:#101015;color:#eee;font:16px system-ui;padding:20px;max-width:640px;margin:auto}h1{color:#c084fc}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;border-radius:10px;font:inherit}input{background:#222;color:white;border:1px solid #777}button{background:#7e22ce;color:white;border:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#222;padding:15px;border-radius:10px}</style></head><body><h1>FastScalp V1.0</h1><p>Private connectivity diagnostics R2. No market scanner.</p><label for="key">Diagnostic access key</label><input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"><button id="check">Check credentials and database</button><button id="send">Send Telegram test messages</button><pre id="result">Ready</pre><script>const k=document.getElementById('key'),r=document.getElementById('result'),buttons=[document.getElementById('check'),document.getElementById('send')];async function run(action){if(!k.value)return;r.textContent='Testingâ¦';buttons.forEach(b=>b.disabled=true);try{const res=await fetch('/diagnostics/'+action,{method:'POST',headers:{Authorization:'Bearer '+k.value},cache:'no-store'});r.textContent=JSON.stringify(await res.json(),null,2);}catch{r.textContent='Request failed';}finally{buttons.forEach(b=>b.disabled=false);}}buttons[0].onclick=()=>run('check');buttons[1].onclick=()=>{if(confirm('Send one test message to each FastScalp destination?'))run('telegram');};</script></body></html>`;
 export default {
   async fetch(request,env){
     const url=new URL(request.url);
@@ -31,17 +39,17 @@ export default {
       if(!await authorized(request,env))return json({error:'Unauthorized'},401);
       const secrets=Object.fromEntries(keys.map(k=>[k,typeof env[k]==='string'&&env[k].trim().length>0?'PRESENT':'MISSING']));
       if(Object.values(secrets).includes('MISSING'))return json({secrets,error:'Missing runtime configuration'},503);
-      const bot=await check(async()=>{const t=await telegram(env,'getMe',{});return t.ok&&t.result?.username?.toLowerCase()==='jiaxufxfastscalpbot'?'PASS':'FAIL (token or bot identity)';});
+      const bot=await check(async()=>{const t=await telegram(env,'getMe',{});return !t.ok?'FAIL (Telegram HTTP '+t.status+')':t.result?.username?.toLowerCase()==='jiaxufxfastscalpbot'?'PASS':'FAIL (bot identity mismatch)';});
       if(url.pathname.endsWith('/telegram')){
         if(bot!=='PASS'||env.TELEGRAM_CHANNEL_ID!=='-1005876717970'||!/^\d+$/.test(env.TELEGRAM_CHAT_ID))return json({bot,error:'Bot or destination configuration mismatch'},400);
         const send=async(chat_id)=>check(async()=>{const t=await telegram(env,'sendMessage',{chat_id,text:'JiaxuFX FastScalp V1.0 - connectivity test only. No trading signal.'});return t.ok?'PASS':'FAIL (Telegram HTTP '+t.status+')';});
         return json({bot,private_chat:await send(env.TELEGRAM_CHAT_ID),vip_channel:await send(env.TELEGRAM_CHANNEL_ID)});
       }
       const supabase=await check(async()=>{
-        const base=new URL(env.SUPABASE_URL);if(base.protocol!=='https:'||base.hostname!=='mfpanzeyvnsmnrmnpvuh.supabase.co')return 'FAIL (FastScalp project URL mismatch)';
-        const u=new URL('/rest/v1/app_settings',base);u.searchParams.set('select','strategy,auto_scan');u.searchParams.set('user_id','eq.'+env.OWNER_USER_ID);
-        const headers={apikey:env.SUPABASE_SECRET_KEY};if(!env.SUPABASE_SECRET_KEY.startsWith('sb_secret_'))headers.Authorization='Bearer '+env.SUPABASE_SECRET_KEY;
-        const r=await fetch(u,{headers,redirect:'error',signal:AbortSignal.timeout(10000)});if(!r.ok)return 'FAIL (Supabase HTTP '+r.status+')';const rows=await r.json();return rows.length===1&&rows[0].strategy==='M5_M1'&&rows[0].auto_scan===false?'PASS (owner settings found; scanner OFF)':'FAIL (owner settings mismatch or scanner enabled)';
+        const base=new URL(env.SUPABASE_URL.trim());if(base.protocol!=='https:'||base.hostname!=='mfpanzeyvnsmnrmnpvuh.supabase.co')return 'FAIL (FastScalp project URL mismatch)';
+        const u=new URL('/rest/v1/app_settings',base);u.searchParams.set('select','strategy,auto_scan');u.searchParams.set('user_id','eq.'+env.OWNER_USER_ID.trim());
+        const key=env.SUPABASE_SECRET_KEY.trim();const headers={apikey:key};if(!key.startsWith('sb_secret_'))headers.Authorization='Bearer '+key;
+        const r=await requestJSON(u,{headers});if(!r.ok)return 'FAIL (Supabase HTTP '+r.status+')';const rows=r.data;if(!Array.isArray(rows))return 'FAIL (unexpected database response)';return rows.length===1&&rows[0].strategy==='M5_M1'&&rows[0].auto_scan===false?'PASS (owner settings found; scanner OFF)':'FAIL (owner settings mismatch or scanner enabled)';
       });
       return json({secrets,supabase,telegram_bot:bot,market_data:'NOT_TESTED',scanner:'OFFLINE'});
     }
