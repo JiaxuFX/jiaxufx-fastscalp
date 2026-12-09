@@ -1,56 +1,50 @@
-
-import { DurableObject } from "cloudflare:workers";
-
+import { DurableObject } from 'cloudflare:workers';
+const keys = ['TWELVE_DATA_API_KEY','TELEGRAM_BOT_TOKEN','TELEGRAM_CHANNEL_ID','TELEGRAM_CHAT_ID','SUPABASE_URL','SUPABASE_SECRET_KEY','OWNER_USER_ID','DIAGNOSTIC_ACCESS_KEY'];
+const json = (data,status=200) => Response.json(data,{status,headers:{'Cache-Control':'no-store'}});
 export class FastScalpEngine extends DurableObject {
-  constructor(ctx, env) {
-    super(ctx, env);
-    this.sql = ctx.storage.sql;
-  }
-
-  async fetch(request) {
-    const result = this.sql.exec(
-      "SELECT 1 AS storage_test"
-    ).one();
-
-    return Response.json({
-      application: "JiaxuFX FastScalp",
-      version: "V1.0",
-      mode: "DIAGNOSTIC",
-      durable_object: "CONNECTED",
-      sqlite_storage:
-        result.storage_test === 1
-          ? "WORKING"
-          : "FAILED",
-      scanner: "OFFLINE",
-      market_data: "NOT_CONNECTED",
-      timestamp: new Date().toISOString()
-    });
+  async fetch() {
+    const r=this.ctx.storage.sql.exec('SELECT 1 AS storage_test').one();
+    return json({application:'JiaxuFX FastScalp',version:'V1.0',mode:'CONNECTIVITY_TEST',durable_object:'CONNECTED',sqlite_storage:r.storage_test===1?'WORKING':'FAILED',scanner:'OFFLINE',market_data:'NOT_CONNECTED',timestamp:new Date().toISOString()});
   }
 }
-
+async function authorized(request,env){
+  const expected=env.DIAGNOSTIC_ACCESS_KEY;
+  const supplied=request.headers.get('Authorization')||'';
+  if(typeof expected!=='string'||expected.length<32||supplied.length>4096)return false;
+  const enc=new TextEncoder();
+  const a=await crypto.subtle.digest('SHA-256',enc.encode(supplied));
+  const b=await crypto.subtle.digest('SHA-256',enc.encode('Bearer '+expected));
+  return crypto.subtle.timingSafeEqual(a,b);
+}
+async function check(fn){try{return await fn();}catch{return 'FAILED (connection or configuration)';}}
+async function telegram(env,method,body){
+  const r=await fetch('https://api.telegram.org/bot'+env.TELEGRAM_BOT_TOKEN+'/'+method,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(10000),redirect:'error'});
+  const d=await r.json();return {ok:r.ok&&d.ok===true,result:d.result,status:r.status};
+}
+const page=`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>FastScalp Diagnostics</title><style>body{background:#101015;color:#eee;font:16px system-ui;padding:20px;max-width:640px;margin:auto}h1{color:#c084fc}input,button{box-sizing:border-box;width:100%;padding:14px;margin:8px 0;border-radius:10px;font:inherit}input{background:#222;color:white;border:1px solid #777}button{background:#7e22ce;color:white;border:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#222;padding:15px;border-radius:10px}</style></head><body><h1>FastScalp V1.0</h1><p>Private connectivity diagnostics. No market scanner.</p><label for="key">Diagnostic access key</label><input id="key" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"><button id="check">Check credentials and database</button><button id="send">Send Telegram test messages</button><pre id="result">Ready</pre><script>const k=document.getElementById('key'),r=document.getElementById('result'),buttons=[document.getElementById('check'),document.getElementById('send')];async function run(action){if(!k.value)return;r.textContent='Testingâ¦';buttons.forEach(b=>b.disabled=true);try{const res=await fetch('/diagnostics/'+action,{method:'POST',headers:{Authorization:'Bearer '+k.value},cache:'no-store'});r.textContent=JSON.stringify(await res.json(),null,2);}catch{r.textContent='Request failed';}finally{buttons.forEach(b=>b.disabled=false);}}buttons[0].onclick=()=>run('check');buttons[1].onclick=()=>{if(confirm('Send one test message to each FastScalp destination?'))run('telegram');};</script></body></html>`;
 export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-
-    if (url.pathname === "/health") {
-      const id =
-        env.FASTSCALP_ENGINE.idFromName(
-          "fastscalp-main"
-        );
-
-      const engine =
-        env.FASTSCALP_ENGINE.get(id);
-
-      return engine.fetch(request);
-    }
-
-    return new Response(
-      "JiaxuFX FastScalp V1.0 - Cloud Engine Diagnostic",
-      {
-        headers: {
-          "Content-Type": "text/plain"
-        }
+  async fetch(request,env){
+    const url=new URL(request.url);
+    if(request.method==='GET'&&url.pathname==='/health')return env.FASTSCALP_ENGINE.get(env.FASTSCALP_ENGINE.idFromName('fastscalp-main')).fetch(request);
+    if(request.method==='GET'&&url.pathname==='/diagnostics')return new Response(page,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"}});
+    if(request.method==='POST'&&['/diagnostics/check','/diagnostics/telegram'].includes(url.pathname)){
+      if(!await authorized(request,env))return json({error:'Unauthorized'},401);
+      const secrets=Object.fromEntries(keys.map(k=>[k,typeof env[k]==='string'&&env[k].trim().length>0?'PRESENT':'MISSING']));
+      if(Object.values(secrets).includes('MISSING'))return json({secrets,error:'Missing runtime configuration'},503);
+      const bot=await check(async()=>{const t=await telegram(env,'getMe',{});return t.ok&&t.result?.username?.toLowerCase()==='jiaxufxfastscalpbot'?'PASS':'FAIL (token or bot identity)';});
+      if(url.pathname.endsWith('/telegram')){
+        if(bot!=='PASS'||env.TELEGRAM_CHANNEL_ID!=='-1005876717970'||!/^\d+$/.test(env.TELEGRAM_CHAT_ID))return json({bot,error:'Bot or destination configuration mismatch'},400);
+        const send=async(chat_id)=>check(async()=>{const t=await telegram(env,'sendMessage',{chat_id,text:'JiaxuFX FastScalp V1.0 - connectivity test only. No trading signal.'});return t.ok?'PASS':'FAIL (Telegram HTTP '+t.status+')';});
+        return json({bot,private_chat:await send(env.TELEGRAM_CHAT_ID),vip_channel:await send(env.TELEGRAM_CHANNEL_ID)});
       }
-    );
+      const supabase=await check(async()=>{
+        const base=new URL(env.SUPABASE_URL);if(base.protocol!=='https:'||base.hostname!=='mfpanzeyvnsmnrmnpvuh.supabase.co')return 'FAIL (FastScalp project URL mismatch)';
+        const u=new URL('/rest/v1/app_settings',base);u.searchParams.set('select','strategy,auto_scan');u.searchParams.set('user_id','eq.'+env.OWNER_USER_ID);
+        const headers={apikey:env.SUPABASE_SECRET_KEY};if(!env.SUPABASE_SECRET_KEY.startsWith('sb_secret_'))headers.Authorization='Bearer '+env.SUPABASE_SECRET_KEY;
+        const r=await fetch(u,{headers,redirect:'error',signal:AbortSignal.timeout(10000)});if(!r.ok)return 'FAIL (Supabase HTTP '+r.status+')';const rows=await r.json();return rows.length===1&&rows[0].strategy==='M5_M1'&&rows[0].auto_scan===false?'PASS (owner settings found; scanner OFF)':'FAIL (owner settings mismatch or scanner enabled)';
+      });
+      return json({secrets,supabase,telegram_bot:bot,market_data:'NOT_TESTED',scanner:'OFFLINE'});
+    }
+    return new Response('JiaxuFX FastScalp V1.0 - Connectivity Diagnostic',{headers:{'Content-Type':'text/plain','Cache-Control':'no-store'}});
   }
 };
