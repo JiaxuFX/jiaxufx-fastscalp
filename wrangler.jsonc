@@ -1,0 +1,23 @@
+
+{
+  "name": "jiaxufx-fastscalp",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-09",
+  "workers_dev": true,
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "FASTSCALP_ENGINE",
+        "class_name": "FastScalpEngine"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": [
+        "FastScalpEngine"
+      ]
+    }
+  ]
+}
